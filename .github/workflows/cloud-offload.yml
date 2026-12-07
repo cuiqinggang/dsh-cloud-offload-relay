@@ -1,0 +1,101 @@
+name: DSH Cloud Offload Workload
+
+on:
+  workflow_dispatch:
+    inputs:
+      chunks:
+        description: "Parallel workload chunks (default 64)"
+        required: false
+        default: "64"
+        type: string
+      iterations:
+        description: "PBKDF2-SHA256 iterations per chunk (default 140000)"
+        required: false
+        default: "140000"
+        type: string
+      payload_kb:
+        description: "Payload size per chunk in KB (default 256)"
+        required: false
+        default: "256"
+        type: string
+      task_tag:
+        description: "Optional run tag (e.g. mobile-trigger / t3-bench)"
+        required: false
+        default: "t3-cloud-offload"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  run-cpu-offload:
+    name: Cloud Linux Runner CPU Offload
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout private relay repository
+        uses: actions/checkout@v4
+
+      - name: Collect Cloud Runner hardware specs
+        id: hw
+        run: |
+          echo "=== Runner Hardware ==="
+          uname -a
+          lscpu | grep -E "Model name|CPU\(s\):|Architecture" || true
+          free -h || true
+          CPU_MODEL=$(lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}')
+          CPU_COUNT=$(nproc)
+          echo "cpu_model=${CPU_MODEL}" >> "$GITHUB_OUTPUT"
+          echo "cpu_count=${CPU_COUNT}" >> "$GITHUB_OUTPUT"
+
+      - name: Run deterministic CPU offload workload
+        id: bench
+        run: |
+          mkdir -p out
+          python3 cpu_offload_workload.py \
+            --chunks "${{ inputs.chunks }}" \
+            --iterations "${{ inputs.iterations }}" \
+            --payload-kb "${{ inputs.payload_kb }}" \
+            --output out/cloud_result.json
+          python3 - <<'PY'
+          import json, os, subprocess
+          data = json.load(open("out/cloud_result.json", "r", encoding="utf-8"))
+          cpu_model = subprocess.check_output(
+              "lscpu | awk -F: '/Model name/{gsub(/^[ \\t]+/, \"\", $2); print $2; exit}'",
+              shell=True,
+              text=True,
+          ).strip()
+          data["runner_meta"] = {
+              "github_run_id": os.environ.get("GITHUB_RUN_ID", ""),
+              "github_run_number": os.environ.get("GITHUB_RUN_NUMBER", ""),
+              "github_actor": os.environ.get("GITHUB_ACTOR", ""),
+              "task_tag": os.environ.get("TASK_TAG", ""),
+              "cpu_model": cpu_model,
+              "runner_os": os.environ.get("RUNNER_OS", ""),
+              "runner_arch": os.environ.get("RUNNER_ARCH", ""),
+          }
+          with open("out/cloud_result.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+          summary_lines = [
+              "## DSH Cloud Offload 执行回执",
+              "",
+              f"- **任务标签**: `{data['runner_meta']['task_tag']}`",
+              f"- **云端 Runner CPU**: `{cpu_model}` ({data['environment']['logical_cpus']} vCPU)",
+              f"- **负载参数**: `chunks={data['workload_params']['chunks']}`, `iterations={data['workload_params']['iterations']}`, `payload_kb={data['workload_params']['payload_kb']}`",
+              f"- **云端计算耗时**: `{data['metrics']['elapsed_fmt']}` ({data['metrics']['elapsed_ms']} ms)",
+              f"- **产物校验 SHA-256**: `{data['metrics']['result_sha256']}`",
+          ]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as sf:
+              sf.write("\n".join(summary_lines) + "\n")
+          print("CLOUD_RESULT_SHA256=" + data["metrics"]["result_sha256"])
+          print("CLOUD_ELAPSED_MS=" + str(data["metrics"]["elapsed_ms"]))
+          PY
+        env:
+          TASK_TAG: ${{ inputs.task_tag }}
+
+      - name: Upload cloud benchmark artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-offload-result
+          path: out/cloud_result.json
+          retention-days: 7

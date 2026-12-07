@@ -1,0 +1,6 @@
+T3_BENCH_RECEIPT.json
+T3_EXECUTION_RECEIPT.md
+bench_runner.py
+artifacts/
+__pycache__/
+*.pyc
